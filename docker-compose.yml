@@ -1,0 +1,31 @@
+version: '3.8'
+
+services:
+  rag-system:
+    build: .
+    container_name: prod-rag-system
+    restart: always  # 崩溃自动重启（高可用）
+    ports:
+      - "8501:8501"  # 端口映射（主机:容器）
+    volumes:
+      - ./data:/app/data  # 文档持久化
+      - ./chroma_db:/app/chroma_db  # 向量库持久化
+      - ./logs:/app/logs  # 日志持久化
+    environment:
+      - ENV=prod  # 生产环境标识
+      - LOG_CONFIG=/app/config/logging.conf  # 日志配置
+      - OLLAMA_MODEL=qwen2:7b  # 本地模型配置
+      - EMBED_MODEL=nomic-embed-text
+    # GPU 支持（可选，需安装 NVIDIA Docker）
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    healthcheck:  # 健康检查（高可用）
+      test: ["CMD", "curl", "-f", "http://localhost:8501/healthz"]
+      interval: 30s
+      timeout: 10s
+      retries: 3

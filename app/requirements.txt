@@ -1,0 +1,29 @@
+# 核心框架
+streamlit==1.35.0
+llama-index==0.10.36
+llama-index-core==0.10.36
+llama-index-llms-ollama==0.1.8
+llama-index-embeddings-ollama==0.1.5
+llama-index-vector-stores-chroma==0.1.2
+llama-index-readers-file==0.1.16
+
+# 向量库
+chromadb==0.5.11
+faiss-cpu==1.7.4
+
+# 多格式解析 + 多模态
+python-docx==0.8.11
+python-pptx==0.6.23
+pandas==2.2.2
+openpyxl==3.1.2
+pillow==10.3.0
+pytesseract==0.3.10
+
+# 安全 + 日志
+python-dotenv==1.0.1
+logging-config==0.7.0
+cryptography==42.0.8
+
+# 性能优化
+numpy==1.26.4
+tqdm==4.66.4
