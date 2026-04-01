@@ -1,15 +1,25 @@
-# 基础镜像（Python 3.11 稳定版）
+# 基础镜像（尽量复用本地缓存，避免重新拉取导致超时）
 FROM python:3.11-slim
 
 ENV DEBIAN_FRONTEND=noninteractive
 
 # 安装系统依赖（OCR + 多格式解析）
-RUN apt-get update -o Acquire::Retries=3 && apt-get install -y --no-install-recommends \
-    tesseract-ocr \
-    tesseract-ocr-chi-sim \
-    poppler-utils \
-    libgl1 \
-    && rm -rf /var/lib/apt/lists/*
+RUN set -eux; \
+    # 使用清华 Debian 镜像，降低国内网络波动导致的构建失败概率
+    for f in /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do \
+      [ -f "$f" ] && sed -i 's|deb.debian.org|mirrors.tuna.tsinghua.edu.cn|g; s|security.debian.org|mirrors.tuna.tsinghua.edu.cn|g' "$f"; \
+    done; \
+    # 禁用语言包下载，减少 apt metadata 体积/内存峰值
+    apt-get update -o Acquire::Retries=5 -o Acquire::http::Timeout=60 -o Acquire::Languages=none; \
+    # 分两次安装，降低单次依赖解析/解压的内存峰值
+    apt-get install -y --no-install-recommends --no-install-suggests --fix-missing \
+      tesseract-ocr \
+      poppler-utils \
+    && rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*; \
+    apt-get update -o Acquire::Retries=5 -o Acquire::http::Timeout=60 -o Acquire::Languages=none; \
+    apt-get install -y --no-install-recommends --no-install-suggests --fix-missing \
+      tesseract-ocr-chi-sim \
+    && rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*
 
 # 设置工作目录
 WORKDIR /app

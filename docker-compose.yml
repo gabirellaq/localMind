@@ -14,16 +14,30 @@ services:
     environment:
       - ENV=prod  # 生产环境标识
       - LOG_CONFIG=/app/config/logging.conf  # 日志配置
-      - OLLAMA_MODEL=qwen2:7b  # 本地模型配置
-      - EMBED_MODEL=nomic-embed-text
-    # GPU 支持（可选，需安装 NVIDIA Docker）
-    deploy:
-      resources:
-        reservations:
-          devices:
-            - driver: nvidia
-              count: 1
-              capabilities: [gpu]
+      # 目录配置（与 volumes 挂载路径保持一致，避免 app/app.py 读到 None）
+      - DATA_DIR=/app/data
+      - PERSIST_DIR=/app/chroma_db
+      - USER_FILE=/app/data/users.json
+      - HASH_FILE=/app/data/file_hashes.json
+      - HISTORY_DIR=/app/data/history
+      - LOG_DIR=/app/logs
+      - OLLAMA_MODEL=qwen3:4b  # 本地模型配置
+      # 容器内访问宿主机 Ollama：
+      # - Mac/Windows Docker Desktop 通常可用 host.docker.internal
+      # - Linux 需改用宿主机网络模式或手动设置网桥路由
+      - OLLAMA_HOST=http://host.docker.internal:11434
+      - EMBED_MODEL=Qwen3-Embedding:latest
+    # GPU 支持（可选，需安装 NVIDIA Docker/Container Toolkit）。
+    # 由于你当前宿主机的 Docker 运行时无法选择 `nvidia` 设备驱动，
+    # 这里先禁用 GPU 以确保容器在 CPU 环境可正常启动。
+    # 若你在具备 NVIDIA GPU 的 Linux 环境部署，可再启用该段：
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: 1
+    #           capabilities: [gpu]
     healthcheck:  # 健康检查（高可用）
       test: ["CMD", "curl", "-f", "http://localhost:8501/healthz"]
       interval: 30s

@@ -9,7 +9,13 @@ from datetime import datetime
 from typing import List, Dict, Optional
 
 # 配置日志（生产级）
-logging.config.fileConfig(os.getenv("LOG_CONFIG", "./config/logging.conf"))
+# 容器内 Dockerfile 会把 config/ 复制到 /app/config，因此这里做路径兜底。
+default_log_config = "/app/config/logging.conf"
+log_config_path = os.getenv("LOG_CONFIG", default_log_config)
+if not os.path.exists(log_config_path):
+    # 兼容旧配置：如果传错/未挂载导致不存在，则回退到容器默认路径
+    log_config_path = default_log_config
+logging.config.fileConfig(log_config_path)
 logger = logging.getLogger("prod-rag")
 
 # LlamaIndex 核心
@@ -26,7 +32,11 @@ from llama_index.core.ingestion import IngestionPipeline
 from llama_index.core.node_parser import SentenceSplitter
 from llama_index.core.extractors import SummaryExtractor
 from llama_index.core.retrievers import BaseRetriever
-from llama_index.llms.ollama import OllamaLLM
+try:
+    # 新版本 llama-index：Ollama
+    from llama_index.llms.ollama import Ollama
+except ImportError:  # 兼容旧版本：可能导出 OllamaLLM
+    from llama_index.llms.ollama import OllamaLLM as Ollama
 from llama_index.embeddings.ollama import OllamaEmbedding
 from llama_index.vector_stores.chroma import ChromaVectorStore
 
@@ -55,20 +65,29 @@ st.set_page_config(
 )
 
 # 目录配置（持久化）
-DATA_DIR = os.getenv("DATA_DIR")
-PERSIST_DIR = os.getenv("PERSIST_DIR")
-USER_FILE = os.getenv("USER_FILE")
-HASH_FILE = os.getenv("HASH_FILE")
-HISTORY_DIR = os.getenv("HISTORY_DIR")
-LOG_DIR = os.getenv("LOG_DIR")
+# 生产环境可能不会显式注入所有环境变量，因此需要提供合理默认值，避免 None 触发 os.makedirs/open 等异常
+DATA_DIR = os.getenv("DATA_DIR", "/data")
+PERSIST_DIR = os.getenv("PERSIST_DIR", "/chroma_db")
+USER_FILE = os.getenv("USER_FILE", "/data/users.json")
+HASH_FILE = os.getenv("HASH_FILE", "/data/file_hashes.json")
+HISTORY_DIR = os.getenv("HISTORY_DIR", "/data/history")
+LOG_DIR = os.getenv("LOG_DIR", "/logs")
 
 # 模型配置
-MODEL_NAME = os.getenv("OLLAMA_MODEL", "qwen2:7b")
-EMBED_MODEL = os.getenv("EMBED_MODEL", "nomic-embed-text")
+MODEL_NAME = os.getenv("OLLAMA_MODEL", "qwen3:4b")
+EMBED_MODEL = os.getenv("EMBED_MODEL", "Qwen3-Embedding:latest")
+# Ollama 访问地址（容器内默认 `localhost:11434` 会指向容器自身）
+# 优先：OLLAMA_BASE_URL，其次：OLLAMA_HOST
+OLLAMA_BASE_URL = (
+    os.getenv("OLLAMA_BASE_URL")
+    or os.getenv("OLLAMA_HOST")
+    or "http://localhost:11434"
+)
 
 # 创建必要目录
 for dir_path in [DATA_DIR, PERSIST_DIR, HISTORY_DIR, LOG_DIR]:
-    os.makedirs(dir_path, exist_ok=True)
+    if dir_path:
+        os.makedirs(dir_path, exist_ok=True)
 
 # ======================
 # 安全加固（生产级）
@@ -200,19 +219,42 @@ def read_file(file_path: str, filename: str) -> str:
 # ======================
 # 向量库（生产级配置）
 # ======================
+_CHROMA_CLIENT = None
+_CHROMA_COLLECTION = None
+
+def get_chroma_collection():
+    """复用同一份 Chroma client/collection，避免 settings 不一致报错。"""
+    global _CHROMA_CLIENT, _CHROMA_COLLECTION
+    if _CHROMA_COLLECTION is not None:
+        return _CHROMA_COLLECTION
+
+    # Chroma 会在磁盘上记录/校验 settings；当你历史上曾用不同 settings 初始化过
+    # 同一个 PERSIST_DIR 时，可能会抛出：
+    # "An instance of Chroma already exists ... with different settings"
+    # 为了尽量不丢数据，这里做“双策略兜底”：先用我们的 settings，
+    # 如果冲突则回退到 Chroma 默认 settings。
+    try:
+        _CHROMA_CLIENT = chromadb.PersistentClient(
+            path=PERSIST_DIR,
+            settings=chromadb.Settings(
+                anonymized_telemetry=False,  # 禁用遥测（生产隐私）
+                persist_interval=60,  # 定时持久化（性能优化）
+            ),
+        )
+    except Exception as e:
+        if "different settings" not in str(e):
+            raise
+        _CHROMA_CLIENT = chromadb.PersistentClient(path=PERSIST_DIR)
+
+    _CHROMA_COLLECTION = _CHROMA_CLIENT.get_or_create_collection(
+        name="prod_rag_collection",
+        metadata={"description": "企业级RAG知识库向量集合"},
+    )
+    return _CHROMA_COLLECTION
+
 def get_storage_context() -> StorageContext:
     """获取存储上下文（单例模式优化）"""
-    client = chromadb.PersistentClient(
-        path=PERSIST_DIR,
-        settings=chromadb.Settings(
-            anonymized_telemetry=False,  # 禁用遥测（生产隐私）
-            persist_interval=60  # 定时持久化（性能优化）
-        )
-    )
-    collection = client.get_or_create_collection(
-        name="prod_rag_collection",
-        metadata={"description": "企业级RAG知识库向量集合"}
-    )
+    collection = get_chroma_collection()
     vector_store = ChromaVectorStore(chroma_collection=collection)
     return StorageContext.from_defaults(vector_store=vector_store)
 
@@ -234,17 +276,34 @@ def get_index() -> VectorStoreIndex:
         st.stop()
 
 # 初始化模型配置
-Settings.llm = OllamaLLM(
-    model=MODEL_NAME,
-    request_timeout=600,
-    temperature=0.1,  # 生产级低温度（更稳定）
-    num_ctx=8192  # 增大上下文窗口
+try:
+    Settings.llm = Ollama(
+        model=MODEL_NAME,
+        base_url=OLLAMA_BASE_URL,
+        request_timeout=600,
+        temperature=0.1,  # 生产级低温度（更稳定）
+        context_window=8192,  # 增大上下文窗口
+    )
+except TypeError:
+    # 兼容旧版本参数名：num_ctx
+    Settings.llm = Ollama(
+        model=MODEL_NAME,
+        base_url=OLLAMA_BASE_URL,
+        request_timeout=600,
+        temperature=0.1,  # 生产级低温度（更稳定）
+        num_ctx=8192,  # 增大上下文窗口
+    )
+Settings.embed_model = OllamaEmbedding(
+    model_name=EMBED_MODEL,
+    base_url=OLLAMA_BASE_URL,
 )
-Settings.embed_model = OllamaEmbedding(model_name=EMBED_MODEL)
 Settings.text_splitter = SentenceSplitter(
     chunk_size=1536,
     chunk_overlap=200,
-    separator=["\n\n", "\n", ". ", " ", ""]
+    # 新版 llama-index：SentenceSplitter.separator 只接受单个字符串
+    # 换段/段落优先使用 paragraph_separator，标点切分由 secondary_chunking_regex（默认）兜底。
+    separator=" ",
+    paragraph_separator="\n\n",
 )
 
 # ======================
@@ -585,7 +644,7 @@ def main_page():
             st.markdown("#### 系统统计")
             index = get_index()
             try:
-                collection = chromadb.PersistentClient(path=PERSIST_DIR).get_collection("prod_rag_collection")
+                collection = get_chroma_collection()
                 doc_count = collection.count()
                 file_count = len([f for f in os.listdir(DATA_DIR) if not f.endswith(".json") and not f.endswith(".key")])
                 history_count = sum([len(json.load(open(os.path.join(HISTORY_DIR, f), "r"))) for f in os.listdir(HISTORY_DIR)])
